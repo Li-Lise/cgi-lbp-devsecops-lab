@@ -1,0 +1,47 @@
+# =============================================================
+# .gitignore — Jour 2 Stack Ticketing
+# SÉCURITÉ : Ne jamais commiter de secrets sur GitHub
+# =============================================================
+
+# Variables d'environnement (mots de passe)
+.env
+*.env
+!.env.example
+
+# Secrets Ansible (si non chiffrés)
+ansible/secrets.yml
+# Note : commiter secrets.yml UNIQUEMENT si chiffré avec ansible-vault
+
+# Logs
+*.log
+logs/
+
+# Fichiers temporaires
+*.tmp
+*.bak
+/tmp/
+
+# Archives téléchargées
+*.tgz
+*.tar.gz
+*.bin
+*.zip
+
+# Répertoires de données locales
+data/
+volumes/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# macOS
+.DS_Store
+
+# Clés SSH (sécurité absolue)
+*.pem
+*.key
+id_rsa*
+id_ed25519*

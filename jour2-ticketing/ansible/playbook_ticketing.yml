@@ -1,0 +1,318 @@
+---
+# =============================================================
+# playbook_ticketing.yml — Ansible Playbook
+# Déploiement automatisé : Jira Software + GLPI
+# CGI / La Banque Postale — Étude de Cas DevOps Jour 2
+# Auteur  : Portfolio DevSecOps — Sup de Vinci
+# Usage   : ansible-playbook -i inventory.ini playbook_ticketing.yml
+# =============================================================
+
+- name: "JOUR 2 — Déploiement Stack Ticketing (Jira + GLPI)"
+  hosts: ticketing_servers
+  become: true
+  gather_facts: true
+
+  vars:
+    # ---- Jira ------------------------------------------------
+    jira_version: "9.12.0"
+    jira_port: 8080
+    jira_install_dir: "/opt/atlassian/jira"
+    jira_home: "/var/atlassian/application-data/jira"
+    jira_user: "jira"
+    jira_db_name: "jiradb"
+    jira_db_user: "jirauser"
+
+    # ---- GLPI ------------------------------------------------
+    glpi_version: "10.0.14"
+    glpi_dir: "/var/www/html/glpi"
+    glpi_files_dir: "/var/lib/glpi"
+    glpi_log_dir: "/var/log/glpi"
+    glpi_config_dir: "/etc/glpi"
+    glpi_db_name: "glpidb"
+    glpi_db_user: "glpiuser"
+
+    # ---- Commun ----------------------------------------------
+    timezone: "Europe/Paris"
+    java_version: "17"
+
+  vars_files:
+    - secrets.yml   # ansible-vault encrypted : mots de passe DB
+
+  # ----------------------------------------------------------
+  pre_tasks:
+
+    - name: "Vérification de la connectivité"
+      ping:
+
+    - name: "Mise à jour du cache apt"
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+  # ----------------------------------------------------------
+  tasks:
+
+    # ===================== PRÉREQUIS ======================
+    - name: "Installation des paquets de base"
+      apt:
+        name:
+          - wget
+          - curl
+          - unzip
+          - rsync
+          - gnupg2
+          - ca-certificates
+          - "openjdk-{{ java_version }}-jdk"
+          - ufw
+        state: present
+
+    - name: "Configuration du timezone"
+      timezone:
+        name: "{{ timezone }}"
+
+    # ===================== POSTGRESQL (Jira) ==============
+    - name: "Installation PostgreSQL"
+      apt:
+        name:
+          - postgresql
+          - postgresql-client
+          - python3-psycopg2
+        state: present
+
+    - name: "Démarrage et activation PostgreSQL"
+      service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: "Création de la base de données Jira"
+      become_user: postgres
+      postgresql_db:
+        name: "{{ jira_db_name }}"
+        encoding: UTF8
+        lc_collate: en_US.UTF-8
+        lc_ctype: en_US.UTF-8
+        template: template0
+        state: present
+
+    - name: "Création de l'utilisateur PostgreSQL Jira"
+      become_user: postgres
+      postgresql_user:
+        name: "{{ jira_db_user }}"
+        password: "{{ jira_db_password }}"   # depuis secrets.yml
+        priv: "{{ jira_db_name }}:ALL"
+        state: present
+
+    # ===================== JIRA SOFTWARE ==================
+    - name: "Création du groupe système Jira"
+      group:
+        name: "{{ jira_user }}"
+        system: true
+        state: present
+
+    - name: "Création de l'utilisateur système Jira"
+      user:
+        name: "{{ jira_user }}"
+        group: "{{ jira_user }}"
+        home: "{{ jira_home }}"
+        shell: /bin/bash
+        system: true
+        create_home: true
+        comment: "Jira Service Account"
+        state: present
+
+    - name: "Création des répertoires Jira"
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ jira_user }}"
+        group: "{{ jira_user }}"
+        mode: "0750"
+      loop:
+        - "{{ jira_install_dir }}"
+        - "{{ jira_home }}"
+        - "/etc/jira"
+
+    - name: "Vérification si Jira est déjà installé"
+      stat:
+        path: "{{ jira_install_dir }}/bin/start-jira.sh"
+      register: jira_installed
+
+    - name: "Téléchargement de l'installateur Jira"
+      get_url:
+        url: "https://www.atlassian.com/software/jira/downloads/binary/atlassian-jira-software-{{ jira_version }}-x64.bin"
+        dest: "/tmp/atlassian-jira-software-{{ jira_version }}-x64.bin"
+        mode: "0755"
+        timeout: 300
+      when: not jira_installed.stat.exists
+
+    - name: "Création du fichier de réponses Jira (installation silencieuse)"
+      template:
+        src: "templates/jira-response.varfile.j2"
+        dest: "/tmp/jira-response.varfile"
+        mode: "0644"
+      when: not jira_installed.stat.exists
+
+    - name: "Installation de Jira en mode silencieux"
+      command: >
+        /tmp/atlassian-jira-software-{{ jira_version }}-x64.bin
+        -q -varfile /tmp/jira-response.varfile
+      args:
+        creates: "{{ jira_install_dir }}/bin/start-jira.sh"
+      when: not jira_installed.stat.exists
+
+    - name: "Déploiement du service systemd Jira"
+      template:
+        src: "templates/jira.service.j2"
+        dest: /etc/systemd/system/jira.service
+        mode: "0644"
+      notify: reload systemd
+
+    - name: "Activation et démarrage du service Jira"
+      service:
+        name: jira
+        state: started
+        enabled: true
+
+    - name: "Ouverture du port Jira dans UFW"
+      ufw:
+        rule: allow
+        port: "{{ jira_port }}"
+        proto: tcp
+        comment: "Jira Software"
+
+    # ===================== MARIADB (GLPI) =================
+    - name: "Installation de MariaDB et PHP pour GLPI"
+      apt:
+        name:
+          - mariadb-server
+          - python3-mysqldb
+          - apache2
+          - libapache2-mod-php8.2
+          - php8.2
+          - php8.2-mysql
+          - php8.2-xml
+          - php8.2-curl
+          - php8.2-gd
+          - php8.2-mbstring
+          - php8.2-zip
+          - php8.2-intl
+          - php8.2-ldap
+          - php8.2-imap
+          - php8.2-apcu
+          - php8.2-opcache
+        state: present
+
+    - name: "Démarrage MariaDB et Apache"
+      service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - mariadb
+        - apache2
+
+    - name: "Création de la base de données GLPI"
+      mysql_db:
+        name: "{{ glpi_db_name }}"
+        encoding: utf8mb4
+        collation: utf8mb4_unicode_ci
+        state: present
+
+    - name: "Création de l'utilisateur MariaDB GLPI"
+      mysql_user:
+        name: "{{ glpi_db_user }}"
+        password: "{{ glpi_db_password }}"   # depuis secrets.yml
+        priv: "{{ glpi_db_name }}.*:ALL"
+        host: localhost
+        state: present
+
+    # ===================== GLPI ===========================
+    - name: "Création des répertoires GLPI"
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: "0755"
+      loop:
+        - "{{ glpi_files_dir }}"
+        - "{{ glpi_log_dir }}"
+        - "{{ glpi_config_dir }}"
+
+    - name: "Téléchargement de GLPI {{ glpi_version }}"
+      get_url:
+        url: "https://github.com/glpi-project/glpi/releases/download/{{ glpi_version }}/glpi-{{ glpi_version }}.tgz"
+        dest: "/tmp/glpi-{{ glpi_version }}.tgz"
+        timeout: 120
+
+    - name: "Extraction de GLPI"
+      unarchive:
+        src: "/tmp/glpi-{{ glpi_version }}.tgz"
+        dest: /var/www/html/
+        remote_src: true
+        owner: www-data
+        group: www-data
+        creates: "{{ glpi_dir }}/index.php"
+
+    - name: "Déploiement de la configuration Apache pour GLPI"
+      template:
+        src: "templates/glpi.conf.j2"
+        dest: /etc/apache2/sites-available/glpi.conf
+        mode: "0644"
+      notify: reload apache2
+
+    - name: "Activation du VirtualHost GLPI"
+      command: a2ensite glpi.conf
+      args:
+        creates: /etc/apache2/sites-enabled/glpi.conf
+      notify: reload apache2
+
+    - name: "Activation des modules Apache"
+      apache2_module:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - rewrite
+        - headers
+      notify: reload apache2
+
+    - name: "Installation de GLPI via CLI"
+      command: >
+        php {{ glpi_dir }}/bin/console database:install
+        --db-host=localhost
+        --db-port=3306
+        --db-name={{ glpi_db_name }}
+        --db-user={{ glpi_db_user }}
+        --db-password={{ glpi_db_password }}
+        --default-language=fr_FR
+        --no-interaction
+      become_user: www-data
+      args:
+        creates: "{{ glpi_config_dir }}/config_db.php"
+
+    - name: "Ouverture des ports web dans UFW"
+      ufw:
+        rule: allow
+        name: "Apache Full"
+
+  # ----------------------------------------------------------
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: true
+
+    - name: reload apache2
+      service:
+        name: apache2
+        state: reloaded
+
+  # ----------------------------------------------------------
+  post_tasks:
+    - name: "Résumé de déploiement"
+      debug:
+        msg:
+          - "✔ Jira Software disponible sur http://{{ ansible_default_ipv4.address }}:{{ jira_port }}"
+          - "✔ GLPI disponible sur http://{{ ansible_default_ipv4.address }}/"
+          - "⚠ Changez immédiatement le mot de passe GLPI par défaut (glpi/glpi)"
+          - "⚠ Finalisez la configuration Jira via l'interface web"
